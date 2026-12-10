@@ -101,3 +101,101 @@ async def test_document_storage_fts_recovers_from_legacy_non_fts_table(tmp_path)
     assert [result["doc_id"] for result in results] == ["legacy-fix"]
 
     await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_persistent_bm25_fallback_searches_without_loading_all_chunks(
+    tmp_path,
+    monkeypatch,
+):
+    storage = DocumentStorage(str(tmp_path / "doc.db"))
+    await storage.initialize()
+    storage.fts5_available = False
+    storage._fts_index_ready = False
+
+    loaded_documents = []
+
+    async def track_get_documents(*args, **kwargs):
+        loaded_documents.append((args, kwargs))
+        return []
+
+    monkeypatch.setattr(storage, "get_documents", track_get_documents)
+
+    await storage.insert_documents_batch(
+        doc_ids=["chunk-1", "chunk-2", "chunk-3"],
+        texts=[
+            "管理员 密码 策略",
+            "普通 用户 文档",
+            "管理员 审计 日志",
+        ],
+        metadatas=[
+            {"kb_doc_id": "doc-1", "kb_id": "kb-1", "chunk_index": 0},
+            {"kb_doc_id": "doc-2", "kb_id": "kb-1", "chunk_index": 0},
+            {"kb_doc_id": "doc-3", "kb_id": "kb-1", "chunk_index": 0},
+        ],
+    )
+    await storage.insert_document(
+        doc_id="chunk-4",
+        text="普通 用户 审计",
+        metadata={"kb_doc_id": "doc-4", "kb_id": "kb-1", "chunk_index": 0},
+    )
+
+    results = await storage.search_sparse(["管理员"], limit=10)
+
+    assert [result["doc_id"] for result in results] == [
+        "chunk-1",
+        "chunk-3",
+        "chunk-2",
+        "chunk-4",
+    ]
+    assert [result["score"] for result in results[:2]] == [0.0, 0.0]
+    assert all(result["score"] >= 0 for result in results)
+    assert loaded_documents == []
+
+    await storage.delete_document_by_doc_id("chunk-1")
+    results = await storage.search_sparse(["管理员"], limit=10)
+
+    assert [result["doc_id"] for result in results[:2]] == [
+        "chunk-3",
+        "chunk-2",
+    ]
+    assert all(result["score"] >= 0 for result in results)
+
+    await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_persistent_bm25_fallback_reflects_inserted_document_immediately(
+    tmp_path,
+):
+    storage = DocumentStorage(str(tmp_path / "doc.db"))
+    await storage.initialize()
+    storage.fts5_available = False
+    storage._fts_index_ready = False
+
+    await storage.insert_document(
+        doc_id="chunk-1",
+        text="旧文档 知识库 检索",
+        metadata={"kb_doc_id": "doc-1", "kb_id": "kb-1", "chunk_index": 0},
+    )
+    await storage.insert_document(
+        doc_id="chunk-2",
+        text="新文档 管理员 密码",
+        metadata={"kb_doc_id": "doc-2", "kb_id": "kb-1", "chunk_index": 0},
+    )
+
+    results = await storage.search_sparse(["管理员", "密码"], limit=10)
+
+    assert [result["doc_id"] for result in results[:2]] == [
+        "chunk-2",
+        "chunk-1",
+    ]
+    assert results[0]["score"] < 0
+    assert results[1]["score"] == 0.0
+
+    missing_results = await storage.search_sparse(["不存在的词"], limit=10)
+
+    assert len(missing_results) == len(results)
+    assert all(result["score"] == 0.0 for result in missing_results)
+
+    await storage.close()

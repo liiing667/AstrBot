@@ -1,6 +1,8 @@
 import json
 import os
+from collections import Counter
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -13,15 +15,27 @@ from astrbot.core import logger
 from astrbot.core.knowledge_base.retrieval.tokenizer import (
     build_fts5_or_query,
     load_stopwords,
+    tokenize_text,
     to_fts5_search_text,
 )
 
 FTS_TABLE_NAME = "documents_fts"
 FTS_REBUILD_BATCH_SIZE = 1000
+BM25_POSTINGS_TABLE_NAME = "bm25_postings"
+BM25_TERMS_TABLE_NAME = "bm25_terms"
+BM25_STATS_TABLE_NAME = "bm25_stats"
+BM25_K1 = 1.5
+BM25_B = 0.75
 
 
 class BaseDocModel(SQLModel, table=False):
     metadata = MetaData()
+
+
+@dataclass
+class SimpleDocument:
+    id: int
+    text: str
 
 
 class Document(BaseDocModel, table=True):
@@ -37,6 +51,7 @@ class Document(BaseDocModel, table=True):
     doc_id: str = Field(nullable=False, unique=True)
     text: str = Field(nullable=False)
     metadata_: str | None = Field(default=None, sa_column=Column("metadata", Text))
+    doc_len: int | None = Field(default=None, nullable=True)
     # Retain the legacy local timestamps without reinterpreting them as UTC.
     created_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=False))
     updated_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=False))
@@ -55,6 +70,7 @@ class DocumentStorage:
         self.fts5_available = False
         self._fts_contentless_delete = False
         self._fts_index_ready = False
+        self._bm25_index_ready = False
         self._stopwords: set[str] | None = None
 
     async def initialize(self) -> None:
@@ -75,6 +91,11 @@ class DocumentStorage:
                     text(
                         "ALTER TABLE documents ADD COLUMN user_id TEXT "
                         "GENERATED ALWAYS AS (json_extract(metadata, '$.user_id')) STORED",
+                    ),
+                )
+                await conn.execute(
+                    text(
+                        "ALTER TABLE documents ADD COLUMN doc_len INTEGER",
                     ),
                 )
 
@@ -99,7 +120,11 @@ class DocumentStorage:
             )
 
             await self._initialize_fts5(conn)
+            await self._initialize_bm25_index(conn)
             await conn.commit()
+
+            if not self.fts5_available:
+                await self.ensure_bm25_index()
 
     async def _initialize_fts5(self, executor) -> None:
         try:
@@ -131,7 +156,7 @@ class DocumentStorage:
             self._fts_contentless_delete = False
             logger.warning(
                 f"SQLite FTS5 is unavailable for document storage {self.db_path}; "
-                f"falling back to in-memory BM25 sparse retrieval: {e}",
+                f"falling back to disk-backed BM25 sparse retrieval: {e}",
             )
 
     async def _create_fts5_table(self, executor, if_not_exists: bool) -> None:
@@ -196,6 +221,42 @@ class DocumentStorage:
 
         normalized_sql_no_whitespace = "".join(normalized_sql.split())
         return True, "contentless_delete=1" in normalized_sql_no_whitespace
+
+    async def _initialize_bm25_index(self, executor) -> None:
+        """Create the persistent BM25 fallback index used when FTS5 is absent."""
+        await executor.execute(
+            text(
+                f"""
+                CREATE TABLE IF NOT EXISTS {BM25_POSTINGS_TABLE_NAME}(
+                    term TEXT NOT NULL,
+                    doc_id INTEGER NOT NULL,
+                    freq INTEGER NOT NULL,
+                    PRIMARY KEY(term, doc_id)
+                ) WITHOUT ROWID
+                """,
+            ),
+        )
+        await executor.execute(
+            text(
+                f"""
+                CREATE TABLE IF NOT EXISTS {BM25_TERMS_TABLE_NAME}(
+                    term TEXT PRIMARY KEY,
+                    doc_freq INTEGER NOT NULL
+                ) WITHOUT ROWID
+                """,
+            ),
+        )
+        await executor.execute(
+            text(
+                f"""
+                CREATE TABLE IF NOT EXISTS {BM25_STATS_TABLE_NAME}(
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    corpus_size INTEGER NOT NULL,
+                    total_doc_len INTEGER NOT NULL
+                )
+                """,
+            ),
+        )
 
     async def connect(self) -> None:
         """Connect to the SQLite database."""
@@ -301,18 +362,39 @@ class DocumentStorage:
         assert self.engine is not None, "Database connection is not initialized."
 
         async with self.get_session() as session, session.begin():
+            tokens = tokenize_text(text, self.stopwords)
             document = Document(
                 id=integer_id,
                 doc_id=doc_id,
                 text=text,
                 metadata_=json.dumps(metadata),
+                doc_len=len(tokens),
                 created_at=datetime.now(),
                 updated_at=datetime.now(),
             )
             session.add(document)
             await session.flush()  # Flush to get the ID
             if document.id is not None:
-                await self._insert_fts_row(session, int(document.id), text)
+                search_text = " ".join(tokens)
+                if self.fts5_available:
+                    await session.execute(
+                        text(
+                            f"""
+                            INSERT INTO {FTS_TABLE_NAME}(rowid, search_text)
+                            VALUES (:rowid, :search_text)
+                            """,
+                        ),
+                        {
+                            "rowid": int(document.id),
+                            "search_text": search_text,
+                        },
+                    )
+                else:
+                    await self._insert_bm25_tokens(
+                        session,
+                        int(document.id),
+                        tokens,
+                    )
             return document.id  # type: ignore
 
     async def insert_documents_batch(
@@ -338,11 +420,15 @@ class DocumentStorage:
             import json
 
             documents = []
+            tokenized_documents = []
             for doc_id, text, metadata in zip(doc_ids, texts, metadatas):
+                tokens = tokenize_text(text, self.stopwords)
+                tokenized_documents.append(tokens)
                 document = Document(
                     doc_id=doc_id,
                     text=text,
                     metadata_=json.dumps(metadata),
+                    doc_len=len(tokens),
                     created_at=datetime.now(),
                     updated_at=datetime.now(),
                 )
@@ -351,6 +437,12 @@ class DocumentStorage:
 
             await session.flush()  # Flush to get all IDs
             await self._insert_fts_rows_batch(session, documents, texts)
+            if not self.fts5_available:
+                await self._insert_bm25_token_batches(
+                    session,
+                    documents,
+                    tokenized_documents,
+                )
             return [doc.id for doc in documents]  # type: ignore
 
     async def delete_document_by_doc_id(self, doc_id: str) -> None:
@@ -370,6 +462,8 @@ class DocumentStorage:
             if document:
                 if document.id is not None:
                     await self._delete_fts_row(session, int(document.id), document.text)
+                    if not self.fts5_available:
+                        await self._delete_bm25_row(session, int(document.id))
                 await session.delete(document)
 
     async def get_document_by_doc_id(self, doc_id: str):
@@ -409,13 +503,23 @@ class DocumentStorage:
             document = result.scalar_one_or_none()
 
             if document:
+                tokens = tokenize_text(new_text, self.stopwords)
                 if document.id is not None:
                     await self._delete_fts_row(session, int(document.id), document.text)
+                    if not self.fts5_available:
+                        await self._delete_bm25_row(session, int(document.id))
                 document.text = new_text
+                document.doc_len = len(tokens)
                 document.updated_at = datetime.now()
                 session.add(document)
                 if document.id is not None:
                     await self._insert_fts_row(session, int(document.id), new_text)
+                    if not self.fts5_available:
+                        await self._insert_bm25_tokens(
+                            session,
+                            int(document.id),
+                            tokens,
+                        )
 
     async def delete_documents(self, metadata_filters: dict) -> None:
         """Delete documents by their metadata filters.
@@ -442,6 +546,8 @@ class DocumentStorage:
             documents = result.scalars().all()
 
             await self._delete_fts_rows_batch(session, documents)
+            if not self.fts5_available:
+                await self._delete_bm25_rows_batch(session, documents)
             for doc in documents:
                 await session.delete(doc)
 
@@ -530,20 +636,142 @@ class DocumentStorage:
 
         self._fts_index_ready = True
 
+    async def ensure_bm25_index(self) -> bool:
+        """Ensure the persistent BM25 fallback index is ready for searches."""
+        if self._bm25_index_ready:
+            return True
+
+        assert self.engine is not None, "Database connection is not initialized."
+
+        async with self.get_session() as session:
+            doc_count = await self._count_documents_in_session(session)
+            try:
+                stats = await self._get_bm25_stats(session)
+            except Exception:
+                stats = None
+            if stats is None or int(stats[0]) != doc_count:
+                await self.rebuild_bm25_index()
+                return True
+
+        self._bm25_index_ready = True
+        return True
+
+    async def rebuild_bm25_index(self) -> None:
+        """Rebuild the disk-backed BM25 index without materializing all chunks."""
+        assert self.engine is not None, "Database connection is not initialized."
+
+        async with self.get_session() as session, session.begin():
+            await session.execute(
+                text(f"DROP TABLE IF EXISTS {BM25_POSTINGS_TABLE_NAME}"),
+            )
+            await session.execute(
+                text(f"DROP TABLE IF EXISTS {BM25_TERMS_TABLE_NAME}"),
+            )
+            await session.execute(
+                text(f"DROP TABLE IF EXISTS {BM25_STATS_TABLE_NAME}"),
+            )
+            await self._initialize_bm25_index(session)
+
+            last_id = 0
+            corpus_size = 0
+            total_doc_len = 0
+            document_frequencies: Counter[str] = Counter()
+            while True:
+                result = await session.execute(
+                    select(Document.id, Document.text)
+                    .where(col(Document.id) > last_id)
+                    .order_by(col(Document.id))
+                    .limit(FTS_REBUILD_BATCH_SIZE),
+                )
+                rows = result.all()
+                if not rows:
+                    break
+
+                postings = []
+                for rowid, content in rows:
+                    tokens = tokenize_text(content, self.stopwords)
+                    total_doc_len += len(tokens)
+                    corpus_size += 1
+                    document_frequencies.update(set(tokens))
+                    await session.execute(
+                        text(
+                            "UPDATE documents SET doc_len = :doc_len WHERE id = :id",
+                        ),
+                        {"doc_len": len(tokens), "id": int(rowid)},
+                    )
+                    postings.extend(
+                        (term, int(rowid), freq)
+                        for term, freq in Counter(tokens).items()
+                    )
+
+                if postings:
+                    await session.execute(
+                        text(
+                            f"""
+                            INSERT INTO {BM25_POSTINGS_TABLE_NAME}(term, doc_id, freq)
+                            VALUES (:term, :doc_id, :freq)
+                            """,
+                        ),
+                        [
+                            {"term": term, "doc_id": doc_id, "freq": freq}
+                            for term, doc_id, freq in postings
+                        ],
+                    )
+                last_id = int(rows[-1][0])
+
+            if corpus_size == 0:
+                await session.execute(
+                    text(
+                        f"""
+                        INSERT INTO {BM25_STATS_TABLE_NAME}(
+                            id, corpus_size, total_doc_len
+                        )
+                        VALUES (1, 0, 0)
+                        """,
+                    ),
+                )
+                self._bm25_index_ready = True
+                return
+
+            await session.execute(
+                text(
+                    f"""
+                    INSERT INTO {BM25_TERMS_TABLE_NAME}(term, doc_freq)
+                    VALUES (:term, :doc_freq)
+                    """,
+                ),
+                [
+                    {"term": term, "doc_freq": doc_freq}
+                    for term, doc_freq in document_frequencies.items()
+                ],
+            )
+            await session.execute(
+                text(
+                    f"""
+                    INSERT INTO {BM25_STATS_TABLE_NAME}(
+                        id, corpus_size, total_doc_len
+                    )
+                    VALUES (1, :corpus_size, :total_doc_len)
+                    """,
+                ),
+                {
+                    "corpus_size": corpus_size,
+                    "total_doc_len": total_doc_len,
+                },
+            )
+
+        self._bm25_index_ready = True
+
     async def search_sparse(
         self,
         query_tokens: list[str],
         limit: int,
     ) -> list[dict] | None:
-        """Search chunks using the FTS5 sparse index.
-
-        Returns None when FTS5 is unavailable so callers can fall back to another
-        sparse retrieval implementation.
-        """
+        """Search chunks using FTS5, with a disk-backed BM25 fallback."""
         if limit <= 0:
             return []
         if not await self.ensure_fts_index():
-            return None
+            return await self._search_bm25(query_tokens, limit)
 
         match_query = build_fts5_or_query(query_tokens)
         if not match_query:
@@ -574,11 +802,115 @@ class DocumentStorage:
             except Exception as e:
                 logger.warning(
                     f"FTS5 sparse search failed for {self.db_path}; "
-                    f"falling back to in-memory BM25: {e}",
+                    f"falling back to persistent BM25: {e}",
                 )
                 self.fts5_available = False
-                return None
+                return await self._search_bm25(query_tokens, limit)
 
+            rows = result.mappings().all()
+            return [
+                {
+                    "id": row["id"],
+                    "doc_id": row["doc_id"],
+                    "text": row["text"],
+                    "metadata": row["metadata"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                    "score": float(row["score"]),
+                }
+                for row in rows
+            ]
+
+    async def _search_bm25(
+        self,
+        query_tokens: list[str],
+        limit: int,
+    ) -> list[dict]:
+        if not await self.ensure_bm25_index() or not query_tokens:
+            return []
+
+        async with self.get_session() as session:
+            stats = await self._get_bm25_stats(session)
+            if stats is None or int(stats[0]) == 0:
+                return []
+
+            unique_query_tokens = list(dict.fromkeys(query_tokens))
+            average_doc_len = int(stats[1]) / int(stats[0])
+            corpus_size = int(stats[0])
+            match_clauses = []
+            params: dict[str, object] = {
+                "limit": int(limit),
+                "avgdl": average_doc_len,
+                "corpus_size": corpus_size,
+            }
+            for index, token in enumerate(unique_query_tokens):
+                term_param = f"term_{index}"
+                match_clauses.append(
+                    f"""
+                    SELECT :{term_param} AS term, doc_id, freq
+                    FROM {BM25_POSTINGS_TABLE_NAME}
+                    WHERE term = :{term_param}
+                    """
+                )
+                params[term_param] = token
+
+            result = await session.execute(
+                text(
+                    f"""
+                    WITH matches AS ({' UNION ALL '.join(match_clauses)}),
+                    scored AS (
+                        SELECT
+                            m.doc_id,
+                            SUM(
+                                LN(
+                                    (:corpus_size - t.doc_freq + 0.5) /
+                                    (t.doc_freq + 0.5)
+                                ) *
+                                (m.freq * (:bm25_k1 + 1.0)) /
+                                (
+                                    m.freq + :bm25_k1 *
+                                    (
+                                        1.0 - :bm25_b +
+                                        :bm25_b * COALESCE(d.doc_len, 0)
+                                        / :avgdl
+                                    )
+                                )
+                            ) AS score
+                        FROM matches m
+                        JOIN {BM25_TERMS_TABLE_NAME} t ON t.term = m.term
+                        JOIN documents d ON d.id = m.doc_id
+                        WHERE LN(
+                            (:corpus_size - t.doc_freq + 0.5) /
+                            (t.doc_freq + 0.5)
+                        ) >= 0
+                        GROUP BY m.doc_id
+                    ),
+                    ranked AS (
+                        SELECT doc_id, score FROM scored
+                        UNION ALL
+                        SELECT id AS doc_id, 0.0 AS score
+                        FROM documents
+                        WHERE id NOT IN (SELECT doc_id FROM scored)
+                    )
+                    SELECT
+                        d.id AS id,
+                        d.doc_id AS doc_id,
+                        d.text AS text,
+                        d.metadata AS metadata,
+                        d.created_at AS created_at,
+                        d.updated_at AS updated_at,
+                        -r.score AS score
+                    FROM ranked r
+                    JOIN documents d ON d.id = r.doc_id
+                    ORDER BY r.score DESC, d.id ASC
+                    LIMIT :limit
+                    """,
+                ).bindparams(
+                    bm25_k1=BM25_K1,
+                    bm25_b=BM25_B,
+                    **params,
+                ),
+            )
             rows = result.mappings().all()
             return [
                 {
@@ -604,6 +936,198 @@ class DocumentStorage:
         )
         count = result.scalar_one_or_none()
         return int(count or 0)
+
+    async def _get_bm25_stats(
+        self,
+        session: AsyncSession,
+    ) -> tuple[int, int] | None:
+        result = await session.execute(
+            text(
+                f"""
+                SELECT corpus_size, total_doc_len
+                FROM {BM25_STATS_TABLE_NAME}
+                WHERE id = 1
+                """,
+            ),
+        )
+        row = result.first()
+        if row is None:
+            return None
+        return int(row[0]), int(row[1])
+
+    async def _refresh_bm25_document_stats(
+        self,
+        session: AsyncSession,
+        document_count_delta: int,
+        token_count_delta: int,
+    ) -> None:
+        await session.execute(
+            text(
+                f"""
+                INSERT INTO {BM25_STATS_TABLE_NAME}(
+                    id, corpus_size, total_doc_len
+                )
+                VALUES (1, :corpus_size, :total_doc_len)
+                ON CONFLICT(id) DO UPDATE SET
+                    corpus_size = corpus_size + :corpus_size,
+                    total_doc_len = total_doc_len + :total_doc_len
+                """,
+            ),
+            {
+                "corpus_size": document_count_delta,
+                "total_doc_len": token_count_delta,
+            },
+        )
+
+    async def _insert_bm25_tokens(
+        self,
+        session: AsyncSession,
+        rowid: int,
+        tokens: list[str],
+    ) -> None:
+        await self._insert_bm25_token_batches(
+            session,
+            [SimpleDocument(id=rowid, text="")],
+            [tokens],
+        )
+
+    async def _insert_bm25_token_batches(
+        self,
+        session: AsyncSession,
+        documents: list[Document | SimpleDocument],
+        tokenized_documents: list[list[str]],
+    ) -> None:
+        params = []
+        document_count = 0
+        token_count = 0
+        term_frequencies: Counter[str] = Counter()
+        for document, tokens in zip(documents, tokenized_documents):
+            if document.id is None:
+                continue
+            document_count += 1
+            frequencies = Counter(tokens)
+            token_count += sum(frequencies.values())
+            term_frequencies.update(frequencies.keys())
+            params.extend(
+                {
+                    "term": term,
+                    "doc_id": int(document.id),
+                    "freq": freq,
+                }
+                for term, freq in frequencies.items()
+            )
+
+        if document_count == 0:
+            return
+
+        await session.execute(
+            text(
+                f"""
+                INSERT INTO {BM25_POSTINGS_TABLE_NAME}(term, doc_id, freq)
+                VALUES (:term, :doc_id, :freq)
+                """,
+            ),
+            params,
+        )
+        if term_frequencies:
+            await session.execute(
+                text(
+                    f"""
+                    INSERT INTO {BM25_TERMS_TABLE_NAME}(term, doc_freq)
+                    VALUES (:term, :doc_freq)
+                    ON CONFLICT(term) DO UPDATE SET
+                        doc_freq = doc_freq + :doc_freq
+                    """,
+                ),
+                [
+                    {"term": term, "doc_freq": added_doc_freq}
+                    for term, added_doc_freq in term_frequencies.items()
+                ],
+            )
+        await self._refresh_bm25_document_stats(
+            session,
+            document_count,
+            token_count,
+        )
+        self._bm25_index_ready = True
+
+    async def _delete_bm25_row(self, session: AsyncSession, rowid: int) -> None:
+        await self._delete_bm25_rows_batch(
+            session,
+            [SimpleDocument(id=rowid, text="")],
+        )
+
+    async def _delete_bm25_rows_batch(
+        self,
+        session: AsyncSession,
+        documents: list[Document | SimpleDocument],
+    ) -> None:
+        rowids = [int(doc.id) for doc in documents if doc.id is not None]
+        if not rowids:
+            return
+
+        old_stats = await self._get_bm25_stats(session)
+        if old_stats is None:
+            self._bm25_index_ready = False
+            return
+        deleted_terms_result = await session.execute(
+            text(
+                f"""
+                SELECT term, COUNT(*)
+                FROM {BM25_POSTINGS_TABLE_NAME}
+                WHERE doc_id IN :rowids
+                GROUP BY term
+                """,
+            ).bindparams(bindparam("rowids", expanding=True)),
+            {"rowids": rowids},
+        )
+        deleted_terms = deleted_terms_result.fetchall()
+        deleted_token_count_result = await session.execute(
+            text(
+                f"""
+                SELECT COALESCE(SUM(freq), 0)
+                FROM {BM25_POSTINGS_TABLE_NAME}
+                WHERE doc_id IN :rowids
+                """,
+            ).bindparams(bindparam("rowids", expanding=True)),
+            {"rowids": rowids},
+        )
+        deleted_token_count = int(
+            deleted_token_count_result.scalar_one() or 0,
+        )
+
+        await session.execute(
+            text(
+                f"DELETE FROM {BM25_POSTINGS_TABLE_NAME} WHERE doc_id IN :rowids",
+            ).bindparams(bindparam("rowids", expanding=True)),
+            {"rowids": rowids},
+        )
+        if deleted_terms:
+            await session.execute(
+                text(
+                    f"""
+                    UPDATE {BM25_TERMS_TABLE_NAME}
+                    SET doc_freq = doc_freq - :doc_freq
+                    WHERE term = :term
+                    """,
+                ),
+                [
+                    {"term": term, "doc_freq": int(doc_freq)}
+                    for term, doc_freq in deleted_terms
+                ],
+            )
+            await session.execute(
+                text(
+                    f"DELETE FROM {BM25_TERMS_TABLE_NAME} "
+                    "WHERE doc_freq <= 0",
+                ),
+            )
+        await self._refresh_bm25_document_stats(
+            session,
+            -len(rowids),
+            -deleted_token_count,
+        )
+        self._bm25_index_ready = True
 
     async def _insert_fts_row(
         self,
